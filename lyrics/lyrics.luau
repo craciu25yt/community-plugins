@@ -120,6 +120,7 @@ local BLEND_MS = 350
 local GRADIENT_CHARS = 6
 local GRADIENT_STEPS = 16
 local POSITION_TOLERANCE_MS = 600
+local nativeGradientLogged = false
 -- Hovering the widget with alternate lyric results opens the selector after a
 -- short intent delay, so a pass-over does not pop the panel.
 local SELECTOR_HOVER_DELAY = 0.55
@@ -214,6 +215,33 @@ local function buildColorRamp(fromHex, toHex, steps)
       math.floor(fb + (tb - fb) * amount + 0.5))
   end
   return ramp
+end
+
+-- Normalized horizontal position of the karaoke frontier for a single
+-- native-gradient label: interpolates between the smooth per-character times
+-- without walking every character on each frame.
+local function nativeGradientProgress(times, position, count)
+  if type(times) ~= "table" or count <= 1 then return 0 end
+  local now = tonumber(position)
+  if not now then return 0 end
+  local first = tonumber(times[1]) or 0
+  local last = tonumber(times[count]) or first
+  if now <= first then return 0 end
+  if now >= last then return 1 end
+  local low, high = 1, count
+  while low < high do
+    local mid = math.floor((low + high + 1) / 2)
+    if (tonumber(times[mid]) or last) <= now then
+      low = mid
+    else
+      high = mid - 1
+    end
+  end
+  local index = math.min(low, count - 1)
+  local startTime = tonumber(times[index]) or first
+  local endTime = tonumber(times[index + 1]) or last
+  local fraction = endTime > startTime and clamp((now - startTime) / (endTime - startTime), 0, 1) or 0
+  return ((index - 1) + fraction) / (count - 1)
 end
 
 local function smoothCharTimes(times, startAt, endAt)
@@ -788,7 +816,44 @@ local function buildLineRow(line, opts)
   local rowBaseColor = opts.secondary and secondaryColor
     or (opts.dim and inactiveColor or rowActive)
 
-  if (opts.solid or opts.dim or not perCharFill)
+  -- Native gradient test path: one gradient-painted label replaces the whole
+  -- per-character label row for active word-timed karaoke lines. The offset
+  -- follows playback position and the paint stays in the host shader instead of
+  -- rebuilding N colored labels.
+  local nativeGradient = opts.useGradient and wordSync and useKaraokeColors
+    and type(charTimes) == "table" and #chars > 1
+    and not opts.cascade and not opts.wave and not opts.typewriter and not opts.blink
+  if nativeGradient then
+    if not nativeGradientLogged then
+      nativeGradientLogged = true
+      noctalia.log("lyrics: native gradient label active")
+    end
+    local fullText = type(text) == "string" and text or ""
+    if fullText == "" then fullText = " " end
+    local activeSpec = karaokeActiveColor or activeColor
+    local inactiveSpec = karaokeInactiveColor or inactiveColor
+    local props = {
+      key = "char-1",
+      text = fullText,
+      color = playing and activeSpec or inactiveSpec,
+      opacity = 1,
+      maxLines = 1,
+      fontFamily = labelFontFamily,
+      fontSize = labelFontSize,
+      fontWeight = labelFontWeight,
+      baseline = labelBaselineValue,
+    }
+    if playing then
+      local edgeStart = 0.35
+      local progress = nativeGradientProgress(charTimes, opts.position, #chars)
+      props.colors = { activeSpec, activeSpec, inactiveSpec, inactiveSpec }
+      props.stops = { 0, edgeStart, 1 - edgeStart, 1 }
+      props.angleDeg = 0
+      props.offset = progress - edgeStart
+      animateIn(FRAME_MS)
+    end
+    labels[1] = ui.label(props)
+  elseif (opts.solid or opts.dim or not perCharFill)
     and not opts.cascade and not opts.wave and not opts.typewriter and not opts.blink then
     local fullText = text
     if type(fullText) ~= "string" or fullText == "" then fullText = " " end
